@@ -1,8 +1,8 @@
 {
-  "versionCode": 51,
-  "versionName": "1.30.9",
+  "versionCode": 52,
+  "versionName": "1.30.10",
   "apkUrl": "https://saadariano.github.io/linkery.ai/WebMark.apk",
-  "releasedAt": "2026-11-24",
-  "notes": "Remembers sync setup across timeouts and improves bookmark sync on slow connections.",
-  "sha256": "ef36fd7e1eea763242dad1638f786e6367de993e97d4db0c8218053d4bec2131"
+  "releasedAt": "2026-12-21",
+  "notes": "Fixes bookmark sync for large collections: reads in small pages with progress, loop protection, and no restart from zero.",
+  "sha256": "071a47cc1c2c84e9edcec8a528aa7dc4965075040c8e2f03b1ccfabfbc6c99b1"
 }

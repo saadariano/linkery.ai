@@ -8433,7 +8433,9 @@ async function request(url,options={}){
  const firestore=url.startsWith('https://firestore.googleapis.com/');
  if(firestore&&Date.now()<quotaUntil)throw quotaError();
  const relay=bookmarkOrigin() && url.startsWith(bookmarkOrigin()+'/');
- const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),relay?45000:15000);
+ const {timeoutMs,...fetchOptions}=options;
+ const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),timeoutMs||(relay?45000:15000));
+ options=fetchOptions;
  try{const r=await fetch(url,{...options,signal:controller.signal});const d=await r.json().catch(error=>{if(r.ok||error.name==='AbortError')throw error;return {};});
   if(!r.ok){if(firestore&&(r.status===429||d.error?.status==='RESOURCE_EXHAUSTED'||/quota exceeded|quota.*exhausted/i.test(d.error?.message||''))){
    quotaFailures++;
@@ -8545,18 +8547,55 @@ async function openBookmark(doc,key){
  }
  verifyBookmarkKey(key);
 }
-async function bookmarkRequest(url,options,key){
- if(!key)return request(url,options);
- if(options?.body&&url.endsWith(':commit')){
+let bookmarkReadCount=0;
+async function bookmarkRequest(url,options,key,step){
+ // Bookmark-sync robustness (test build): when a step label is given
+ // ('reading bookmarks' / 'writing bookmarks'), transient connection
+ // failures are retried a few times with short backoff, each attempt has
+ // its own timeout, and the final error names the step instead of raw
+ // 'Failed to fetch'. Auth (401/403), quota, conflict (400/409/412),
+ // not-found (404) and decryption errors are never retried or rewritten,
+ // so existing sign-in / quota / conflict / marker handling is preserved.
+ // Notes and passwords call this without a step and are unchanged.
+ if(key&&options?.body&&url.endsWith(':commit')){
   const {writes}=JSON.parse(options.body);
   for(const write of writes)await sealBookmark(write.update,key);
   options={...options,body:JSON.stringify({writes})};
  }
- const result=await request(url,{...options,redirect:'error'});
- const docs=Array.isArray(result)?result.filter(row=>row.found).map(row=>row.found):
-  result.documents||(result.fields?[result]:[]);
- for(const doc of docs)await openBookmark(doc,key);
- return result;
+ const attempts=step?3:1;
+ for(let attempt=1;;attempt++){
+  try{
+   const result=await request(url,key?{...options,redirect:'error',timeoutMs:step?(step==='writing bookmarks'?30000:60000):undefined}:{...options,timeoutMs:step?60000:undefined});
+   if(key){
+    const docs=Array.isArray(result)?result.filter(row=>row.found).map(row=>row.found):
+     result.documents||(result.fields?[result]:[]);
+    for(const doc of docs)await openBookmark(doc,key);
+   }
+   return result;
+  }catch(error){
+   if(!step)throw error;
+   const transient=!error.quota&&!error.bookmarkPassphrase&&
+    (error.name==='AbortError'||error.name==='TypeError'||
+     [502,503,504].includes(error.status)||
+     /failed to fetch|network|load failed/i.test(error.message||''));
+   if(transient&&attempt<attempts){
+    await new Promise(resolve=>setTimeout(resolve,step==='reading bookmarks'?(attempt===1?2000:5000):(attempt===1?1000:2500)));
+    continue;
+   }
+   if(transient){
+    const after=step==='reading bookmarks'?' after '+bookmarkReadCount+' records':'';
+    const failure=Error(error.status
+     ?'Server error '+error.status+' while '+step+after+'. Your changes are saved locally; try Sync again.'
+     :error.name==='AbortError'
+      ?'Could not finish '+step+after+' \u2014 connection timed out. Your changes are saved locally; try Sync again.'
+      :'Could not finish '+step+after+' \u2014 the connection failed. Your changes are saved locally; try Sync again.');
+    failure.bookmarkStep=step;
+    failure.cause=error;
+    throw failure;
+   }
+   throw error;
+  }
+ }
 }
 function scheduleBookmarkSync(delay=1200){
  if(!bookmarkOrigin()||!session||(!savedBookmarkKey()&&!bookmarkKey))return;
@@ -8609,7 +8648,7 @@ function journal(value){
 }
 async function bookmarkMarker(path,key){
  try{
-  const doc=await bookmarkRequest(bookmarkBase()+path+'/webmark-bookmark-index-v1',{headers:await headers()},key);
+  const doc=await bookmarkRequest(bookmarkBase()+path+'/webmark-bookmark-index-v1',{headers:await headers()},key,'reading bookmarks');
   return {value:doc.fields?.value?.stringValue||'',version:doc.updateTime};
  }catch(error){
   if(error.status!==404)throw error;
@@ -8624,6 +8663,7 @@ function addRemoteRecord(doc,map,versions){
  }catch{}
 }
 async function remote(account,key){
+ bookmarkReadCount=0;emit('Reading bookmarks\u2026 0 records');
  const path='/users/'+encodeURIComponent(account)+'/records';
  const marker=await bookmarkMarker(path,key);
  const saved=remoteCache||read(CHECKPOINT_KEY,null);
@@ -8636,26 +8676,81 @@ async function remote(account,key){
  if(index>=0){
   const keys=[...new Set(entries.slice(index+1).flatMap(entry=>entry.keys))];
   const prefix='projects/'+config.projectId+'/databases/(default)/documents'+path+'/';
-  for(let start=0;start<keys.length;start+=50){
+  for(let start=0;start<keys.length;start+=10){
    if(session?.uid!==account)throw Error('The Google account changed during sync.');
    const rows=await bookmarkRequest(bookmarkBase()+':batchGet',{method:'POST',headers:await headers(),
-       body:JSON.stringify({documents:keys.slice(start,start+50).map(id=>prefix+id)})},key);
-   if(!Array.isArray(rows)||rows.length!==Math.min(50,keys.length-start)||rows.some(row=>!row.found)){
+       body:JSON.stringify({documents:keys.slice(start,start+10).map(id=>prefix+id)})},key,'reading bookmarks');
+   if(!Array.isArray(rows)||rows.length!==Math.min(10,keys.length-start)||rows.some(row=>!row.found)){
     throw Error('Could not verify the changed bookmarks. Try syncing again.');
    }
-   for(const {found} of rows)addRemoteRecord(found,map,versions);
+   for(const {found} of rows){addRemoteRecord(found,map,versions);bookmarkReadCount++;emit('Reading bookmarks\u2026 '+bookmarkReadCount+' records');}
   }
  }else{
+  // Pagination loop guard (test build): the relay returns ~20 records
+  // per page regardless of pageSize and the collection holds >4000
+  // unique records, so cap the read at 5000 pages. Stop on a repeated
+  // token or a page with no new unique record keys; count unique only.
   let page='';
-  do{
+  const seenPageTokens=new Set(),seenRecordKeys=new Set();
+  let pagesRead=0;
+  while(true){
+   if(pagesRead>=5000)throw Error('Could not finish reading bookmarks after '+seenRecordKeys.size+' records \u2014 stopped after 5000 pages to prevent a pagination loop. Try syncing again.');
    if(session?.uid!==account)throw Error('The Google account changed during sync.');
-   const result=await bookmarkRequest(bookmarkBase()+path+'?pageSize=200'+(page?'&pageToken='+encodeURIComponent(page):''),{headers:await headers()},key);
-   for(const doc of result.documents||[])addRemoteRecord(doc,map,versions);
-   page=result.nextPageToken||'';
-  }while(page);
-  if((await bookmarkMarker(path,key)).version!==marker.version)return null;
+   pagesRead++;
+   const result=await bookmarkRequest(bookmarkBase()+path+'?pageSize=20'+(page?'&pageToken='+encodeURIComponent(page):''),{headers:await headers()},key,'reading bookmarks');
+   let newKeys=0;
+   for(const doc of result.documents||[]){
+    const recordKey=typeof doc?.name==='string'?doc.name.split('/').at(-1):'';
+    if(recordKey&&!seenRecordKeys.has(recordKey)){seenRecordKeys.add(recordKey);newKeys++;}
+    addRemoteRecord(doc,map,versions);
+   }
+   bookmarkReadCount=seenRecordKeys.size;
+   emit('Reading bookmarks\u2026 '+bookmarkReadCount+' records');
+   const nextPage=result.nextPageToken||'';
+   if(!nextPage)break;
+   if(seenPageTokens.has(nextPage)){
+    console.warn('WebMark bookmark pagination loop guard: repeated page token, stopping read with '+bookmarkReadCount+' unique records.');
+    emit('Reading bookmarks\u2026 '+bookmarkReadCount+' records (repeated page stopped)');
+    break;
+   }
+   if(newKeys===0){
+    console.warn('WebMark bookmark pagination loop guard: page added no new records, stopping read with '+bookmarkReadCount+' unique records.');
+    emit('Reading bookmarks\u2026 '+bookmarkReadCount+' records (no new records, stopped)');
+    break;
+   }
+   seenPageTokens.add(nextPage);
+   page=nextPage;
+  }
+  // Accept the read snapshot even if the marker changed during the
+  // long full-list read (discarding it restarted sync from 0 forever).
+  // Keep the ORIGINAL marker in the returned cache/checkpoint: the
+  // journal diff on the next sync then re-reads any records changed
+  // during this read instead of claiming them, so nothing is lost.
+  // If this sync writes, the marker precondition may conflict and the
+  // existing conflict retry re-reads safely.
  }
  return remoteCache={account,project:config.projectId,origin:bookmarkOrigin()||undefined,marker,map,versions};
+}
+// Size-aware bookmark commit batches (test build): cap the estimated
+// sealed payload of one commit at about 450 KB (reserving room for the
+// journal marker write that writeBookmarkBatch appends to every batch),
+// keep the old per-batch count caps (5 encrypted / 25 plain), and always
+// allow a single write through on its own even if it exceeds the cap
+// (the existing 700000-byte per-bookmark limit still applies earlier).
+function bookmarkWriteBatches(writes,maxCount,markerValueLength,sealed){
+ const cap=450000;
+ const estimate=bytes=>sealed?Math.ceil(bytes*4/3)+256:bytes+64;
+ const markerReserve=estimate((markerValueLength||0)+512);
+ const batches=[];let batch=[],batchBytes=markerReserve;
+ for(const write of writes){
+  const size=estimate(new TextEncoder().encode(JSON.stringify(write)).length);
+  if(batch.length&&(batch.length>=maxCount||batchBytes+size>cap)){
+   batches.push(batch);batch=[];batchBytes=markerReserve;
+  }
+  batch.push(write);batchBytes+=size;
+ }
+ if(batch.length)batches.push(batch);
+ return batches;
 }
 async function writeBookmarkBatch(account,cloud,batch,merged,key){
  const keys=batch.map(write=>write.update.name.split('/').at(-1));
@@ -8667,7 +8762,7 @@ async function writeBookmarkBatch(account,cloud,batch,merged,key){
   fields:{value:{stringValue:value}}
  },currentDocument:cloud.marker.version?{updateTime:cloud.marker.version}:{exists:false}};
  const result=await bookmarkRequest(bookmarkBase()+':commit',{method:'POST',headers:await headers(),
-     body:JSON.stringify({writes:[...batch,marker]})},key);
+     body:JSON.stringify({writes:[...batch,marker]})},key,'writing bookmarks');
  cloud.marker={value,version:result.writeResults?.at(-1)?.updateTime||result.commitTime};
  keys.forEach((key,index)=>{
   cloud.map[key]=merged[key];
@@ -8701,11 +8796,11 @@ async function syncBookmarks(manual){
     const value=JSON.stringify(r);if(new TextEncoder().encode(value).length>700000)throw Error('A bookmark is too large to sync. Use a smaller uploaded image.');
     return {update:{name:'projects/'+config.projectId+'/databases/(default)/documents/users/'+account+'/records/'+r.key,fields:{value:{stringValue:value}}},currentDocument:cloud.versions[r.key]?{updateTime:cloud.versions[r.key]}:{exists:false}};
    });let conflict=false;
-   const writeCount=writes.length||(!journal(cloud.marker.value).length?1:0);
-   const batchSize=key?5:25;
-   for(let i=0;i<writeCount;i+=batchSize){
+   const batches=bookmarkWriteBatches(writes,key?5:25,cloud.marker.value.length,!!key);
+   if(!batches.length&&!journal(cloud.marker.value).length)batches.push([]);
+   for(const batch of batches){
     if(session?.uid!==account)return;
-    try{await writeBookmarkBatch(account,cloud,writes.slice(i,i+batchSize),merged,key);}
+    try{await writeBookmarkBatch(account,cloud,batch,merged,key);}
     catch(e){
      if([409,412,400].includes(e.status)&&/ABORTED|FAILED_PRECONDITION|ALREADY_EXISTS|precondition|exists/i.test(e.message)){conflict=true;break}
      throw e;
@@ -8733,7 +8828,7 @@ async function syncBookmarks(manual){
   bookmarkRetryAt=Date.now()+30000;
   if(e.bookmarkPassphrase&&bookmarkKey?.key===key&&!savedBookmarkKey())bookmarkKey=null;
  }
- if(e.quota)emit(e.message);else if(e.status===401||e.status===403)emit('Sync needs attention: sign in again or check project permissions');else emit('Saved locally · '+(e.name==='AbortError'?'connection timed out':e.message))}finally{busy=false;for(const fn of listeners)fn(info())}
+ if(e.quota)emit(e.message);else if(e.status===401||e.status===403)emit('Sync needs attention: sign in again or check project permissions');else emit('Saved locally · '+(e.name==='AbortError'?'connection timed out'+(e.bookmarkStep?' while '+e.bookmarkStep:'')+'. Your changes are saved locally; try Sync again.':e.message))}finally{busy=false;for(const fn of listeners)fn(info())}
 }
 async function loadConfig(){if(globalThis.location?.protocol==='file:'){config={enabled:false};return}try{config=await request('./cloud-config.json')}catch{config={enabled:false}}if(!config.enabled)return;for(const key of ['apiKey','projectId','authDomain','authPageUrl'])if(!config[key]){config.enabled=false;return}const url=new URL(config.authPageUrl);if(url.protocol!=='https:'||url.hostname!==config.authDomain){config.enabled=false;return}
  if(!config.enabled||!config.bookmarkSyncConfigUrl||!globalThis.WebMarkAndroid)return;
@@ -8897,6 +8992,7 @@ async function syncPasswordVault(account,merge,manual=false,automatic=false){
 
 window.WebMarkCloud={syncPasswordVault,syncNotes,attach,changed,scheduleBookmarkSync,signIn,signOut,sync,info,nativeResult,subscribe(fn){listeners.add(fn);fn(info());return()=>listeners.delete(fn)}};
 })();
+
 </script><script>
 (function(){'use strict';
 const t=key=>WebMarkLocale.text(key);
@@ -12678,5 +12774,278 @@ dialog[data-workspace-theme="dark"] .wm-note-reminder-badge{color:#ffc180}
     }
 })();
 </script>
+<!-- WebMark Muse connection (notes & bookmarks only) — added to 1.30.9 web build. Passwords and locked notes are never shared. -->
+<style id="wm-muse-style">
+#wm-muse-connection{width:min(640px,calc(100% - 24px));max-height:min(88dvh,760px);overflow:auto}
+#wm-muse-connection::backdrop{background:rgba(0,0,0,.55)}
+#wm-muse-connection .wm-muse-body{padding:16px;display:flex;flex-direction:column;gap:12px;color:var(--text,#111827);background:var(--bg,#ffffff)}
+#wm-muse-connection p{margin:0;line-height:1.5}
+#wm-muse-connection .wm-muse-warn{border:1px solid var(--border,#d4d4d8);border-radius:10px;padding:10px 12px;background:var(--card,#f4f4f5);color:var(--text,#111827)}
+#wm-muse-connection .wm-muse-actions{display:flex;flex-wrap:wrap;gap:8px}
+#wm-muse-connection .wm-muse-actions button{flex:1 1 180px;min-height:44px}
+#wm-muse-connection button:disabled{opacity:.55;cursor:wait}
+#wm-muse-status{white-space:pre-wrap;overflow-wrap:anywhere}
+#wm-muse-setup{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--border,#d4d4d8);border-radius:10px;padding:12px;margin:0;background:var(--card,#f4f4f5);color:var(--text,#111827);font-size:13px;line-height:1.5;max-height:40dvh;overflow:auto}
+.wm-muse-section{padding:14px;border:1px solid var(--border,#d4d4d8);border-radius:14px;margin:12px 0;background:var(--card,#ffffff);color:var(--text,#111827)}
+.wm-muse-section .wm-muse-open{width:100%;min-height:44px;font-weight:600}
+.wm-muse-section p{margin:8px 0 0;line-height:1.45;color:var(--text-dim,var(--text,#111827))}
+</style>
+<script id="wm-muse-script">
+(() => {
+  'use strict';
+  if (document.getElementById('wm-muse-connection')) return;
+
+  const AUTH_KEY = 'wm_google_session_v1';
+  const dialog = document.createElement('dialog');
+  dialog.id = 'wm-muse-connection';
+  dialog.className = 'wm-note-window';
+  dialog.setAttribute('aria-labelledby', 'wm-muse-title');
+  dialog.innerHTML =
+    '<header class="wm-notes-header"><h2 id="wm-muse-title">Muse connection</h2>' +
+    '<button type="button" class="wm-notes-button" id="wm-muse-close" aria-label="Close">×</button></header>' +
+    '<div class="wm-notes-fields wm-muse-body">' +
+    '<p>Connect only <strong>Notes and Bookmarks</strong> to Muse, so you can ask Muse to find things in WebMark for you.</p>' +
+    '<p class="wm-muse-warn"><strong>Passwords are never shared with Muse.</strong> Locked-note content, admin passwords and Google login tokens are also excluded.</p>' +
+    '<p>Sign in with Google in WebMark first. Creating a connection also needs the WebMark Muse API deployed in Firebase — if it is not deployed yet, this panel will say so.</p>' +
+    '<div class="wm-note-toolbar wm-muse-actions">' +
+    '<button type="button" class="wm-notes-button" id="wm-muse-pair">Create 7-day connection</button>' +
+    '<button type="button" class="wm-notes-button" id="wm-muse-revoke">Revoke all connections</button>' +
+    '<button type="button" class="wm-notes-button" id="wm-muse-activity">Recent activity</button>' +
+    '</div>' +
+    '<p id="wm-muse-status" role="status" aria-live="polite">Not connected</p>' +
+    '<pre id="wm-muse-setup" hidden></pre>' +
+    '<button type="button" class="wm-notes-button" id="wm-muse-copy" hidden>Copy connection details</button>' +
+    '<p class="wm-muse-warn">The connection key is like a password. <strong>Do not paste it in chat.</strong> Enter it only on the secure connection page Muse gives you. It expires after 7 days and is shown here only until you close this panel.</p>' +
+    '<p>After Muse changes your cloud notes or bookmarks, tap <strong>Sync now</strong> in WebMark to download the changes.</p>' +
+    '</div>';
+  document.body.append(dialog);
+
+  const $ = (id) => document.getElementById(id);
+  const statusEl = $('wm-muse-status');
+  const setupEl = $('wm-muse-setup');
+  const copyBtn = $('wm-muse-copy');
+  const actionBtns = [$('wm-muse-pair'), $('wm-muse-revoke'), $('wm-muse-activity')];
+  let secret = '';
+  let busy = false;
+
+  function setStatus(text) { statusEl.textContent = text; }
+  function clearSecret() {
+    secret = '';
+    setupEl.textContent = '';
+    setupEl.hidden = true;
+    copyBtn.hidden = true;
+  }
+  function setBusy(value) {
+    busy = value;
+    for (const b of actionBtns) b.disabled = value;
+  }
+
+  $('wm-muse-close').onclick = () => dialog.close();
+  dialog.addEventListener('close', clearSecret);
+
+  function storage() {
+    return (typeof wmStorage !== 'undefined' && wmStorage) ? wmStorage : localStorage;
+  }
+
+  async function readSession() {
+    try {
+      if (typeof wmStorage !== 'undefined' && wmStorage && wmStorage.ready) await wmStorage.ready;
+    } catch (e) { /* fall through to the stored value */ }
+    let session = null;
+    try { session = JSON.parse(storage().getItem(AUTH_KEY)); } catch (e) { session = null; }
+    if (!session || !session.uid || !session.idToken) return null;
+    // If the app reports a different signed-in user, trust the app.
+    try {
+      const info = window.WebMarkCloud && window.WebMarkCloud.info && window.WebMarkCloud.info();
+      if (info && info.user && info.user.uid && info.user.uid !== session.uid) return null;
+    } catch (e) { /* info is a cross-check only */ }
+    return session;
+  }
+
+  async function loadConfig() {
+    if (location.protocol === 'file:') {
+      throw new Error('Open the published WebMark web version (or the app) and sign in with Google first. The Muse connection cannot run from a local file.');
+    }
+    let config = null;
+    try {
+      const r = await fetch('./cloud-config.json', { cache: 'no-store' });
+      if (r.ok) config = await r.json();
+    } catch (e) { config = null; }
+    if (!config || !config.enabled || !config.projectId) {
+      throw new Error('Google sign-in is not configured for this WebMark project yet.');
+    }
+    if (config.museConnectorEnabled === false) {
+      throw new Error('Muse connector is disabled for this WebMark project.');
+    }
+    return config;
+  }
+
+  // Same token handling as WebMark's own cloud sync: reuse the stored
+  // Firebase ID token, refresh it the same way when it is about to expire,
+  // and write the refreshed session back under the app's own key.
+  async function freshIdToken(config, session) {
+    if (session.expiresAt && session.expiresAt > Date.now() + 90000) return session.idToken;
+    if (!session.refreshToken || !config.apiKey) {
+      throw new Error('Your Google sign-in has expired. Sign in with Google in WebMark again, then retry.');
+    }
+    const r = await fetch('https://securetoken.googleapis.com/v1/token?key=' + encodeURIComponent(config.apiKey), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: session.refreshToken })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.id_token) {
+      throw new Error('Your Google sign-in has expired. Sign in with Google in WebMark again, then retry.');
+    }
+    if (d.user_id && d.user_id !== session.uid) {
+      throw new Error('Google account changed. Sign in with Google in WebMark again, then retry.');
+    }
+    const updated = Object.assign({}, session, {
+      idToken: d.id_token,
+      refreshToken: d.refresh_token || session.refreshToken,
+      uid: d.user_id || session.uid,
+      expiresAt: Date.now() + Number(d.expires_in || 3600) * 1000
+    });
+    try { storage().setItem(AUTH_KEY, JSON.stringify(updated)); } catch (e) { /* app will refresh on its own sync */ }
+    return updated.idToken;
+  }
+
+  async function call(action) {
+    if (busy) return null;
+    setBusy(true);
+    setStatus('Working…');
+    try {
+      const config = await loadConfig();
+      const session = await readSession();
+      if (!session) throw new Error('Sign in with Google in WebMark first, then create the Muse connection.');
+      const account = session.uid;
+      const idToken = await freshIdToken(config, session);
+      const url = 'https://europe-west1-' + encodeURIComponent(config.projectId) + '.cloudfunctions.net/webmarkMuse';
+      let response;
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + idToken, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: action })
+        });
+      } catch (e) {
+        throw new Error('Could not reach the Muse API. Check your internet connection and try again.');
+      }
+      if (response.status === 404) {
+        throw new Error('Muse API is not deployed yet. Deploy the WebMark Muse API in Firebase first, then try again.');
+      }
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const message = (data && data.error && data.error.message) || ('Muse API request failed (' + response.status + ').');
+        throw new Error(message);
+      }
+      const after = await readSession();
+      if (!after || after.uid !== account) throw new Error('Google account changed. Nothing was linked — try again.');
+      return { data: data, projectId: config.projectId };
+    } catch (e) {
+      setStatus(e && e.message ? e.message : 'Something went wrong. Try again.');
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  $('wm-muse-pair').onclick = async () => {
+    const result = await call('pair');
+    if (!result) return;
+    const data = result.data;
+    if (!data.token) { setStatus('The Muse API did not return a connection key. Try again.'); return; }
+    secret =
+      'Endpoint: https://europe-west1-' + result.projectId + '.cloudfunctions.net/webmarkMuse\n' +
+      'Authorization: Bearer ' + data.token + '\n' +
+      'Use POST JSON {"action":"notes.list","input":{}}.\n' +
+      'Actions: notes.list/create/update/trash/restore; bookmarks.list/create/update/trash/restore; folders.list/create; notifications.list.\n' +
+      'For creating a note use title, body, folderId and optional reminderAt (future Unix milliseconds). For a bookmark use title, url, description, folderId. For folders.create specify app (notes or bookmarks) and name. Updates require id.\n' +
+      'No passwords or locked notes. Manual Sync now in WebMark downloads changes.\n' +
+      'Expires: ' + new Date(data.expiresAt).toLocaleString();
+    setupEl.textContent = secret;
+    setupEl.hidden = false;
+    copyBtn.hidden = false;
+    setStatus('Connection key created. Copy the details and enter them only on the secure connection page Muse gives you — do not paste the key in chat. Treat the key like a password.');
+  };
+
+  copyBtn.onclick = async () => {
+    if (!secret) return;
+    try {
+      if (typeof wmCopy === 'function') await wmCopy(secret);
+      else await navigator.clipboard.writeText(secret);
+      setStatus('Copied connection details. Enter them only on the secure connection page Muse gives you — do not paste the key in chat.');
+    } catch (e) {
+      setStatus('Copy failed. Select the connection details above and copy them manually.');
+    }
+  };
+
+  $('wm-muse-revoke').onclick = async () => {
+    if (!confirm('Revoke all Muse connections for this Google account?')) return;
+    const result = await call('revoke');
+    if (!result) return;
+    clearSecret();
+    setStatus('All connection keys revoked.');
+  };
+
+  $('wm-muse-activity').onclick = async () => {
+    const result = await call('activity');
+    if (!result) return;
+    const events = result.data && result.data.events;
+    setStatus(events && events.length
+      ? events.map((x) => new Date(x.at).toLocaleString() + ' · ' + x.action).join('\n')
+      : 'No connector activity yet.');
+  };
+
+  function openDialog() {
+    try { dialog.showModal(); }
+    catch (e) { dialog.setAttribute('open', ''); }
+  }
+
+  function addButton(target, withSection) {
+    if (!target || target.querySelector('.wm-muse-open')) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'wm-notes-button wm-muse-open';
+    button.textContent = 'Muse · Notes & Bookmarks';
+    button.onclick = openDialog;
+    if (withSection) {
+      const section = document.createElement('section');
+      section.className = 'wm-muse-section';
+      const note = document.createElement('p');
+      note.textContent = 'Ask Muse to find things in your notes and bookmarks. Passwords are never shared.';
+      section.append(button, note);
+      target.append(section);
+    } else {
+      target.append(button);
+    }
+  }
+
+  function addButtons() {
+    addButton(document.querySelector('#wm-note-settings .wm-notes-fields'), false);
+    addButton(document.getElementById('settingsPageBody'), true);
+    addButton(document.querySelector('#settingsModal .mc'), true);
+  }
+
+  addButtons();
+  // Settings views can be re-rendered by the app; re-add the button if it
+  // disappears. Observe only the settings containers, throttled to one
+  // check per frame, so normal app rendering is not slowed down.
+  let queued = false;
+  const observer = new MutationObserver(() => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; addButtons(); });
+  });
+  for (const target of [
+    document.querySelector('#wm-note-settings .wm-notes-fields'),
+    document.getElementById('settingsPageBody'),
+    document.querySelector('#settingsModal .mc')
+  ]) {
+    if (target) observer.observe(target, { childList: true, subtree: true });
+  }
+})();
+</script>
+
 </body>
 </html>
