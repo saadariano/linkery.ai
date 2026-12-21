@@ -1,8 +1,8 @@
 {
-  "versionCode": 52,
-  "versionName": "1.30.10",
+  "versionCode": 53,
+  "versionName": "1.30.11",
   "apkUrl": "https://saadariano.github.io/linkery.ai/WebMark.apk",
   "releasedAt": "2026-12-21",
-  "notes": "Fixes bookmark sync for large collections: reads in small pages with progress, loop protection, and no restart from zero.",
-  "sha256": "071a47cc1c2c84e9edcec8a528aa7dc4965075040c8e2f03b1ccfabfbc6c99b1"
+  "notes": "Adds Samsung-Notes-style Save note as (PDF, Word, PowerPoint, Image, Text) and fixes bookmark sync for large collections: reads in small pages with progress, loop protection, and no restart from zero.",
+  "sha256": "ccf14b49a6296e4655610c02e75f8a31a488bdeecab5d175fd57c41401a69607"
 }
