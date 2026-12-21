@@ -1,8 +1,8 @@
 {
-  "versionCode": 54,
-  "versionName": "1.30.12",
+  "versionCode": 55,
+  "versionName": "1.31.0",
   "apkUrl": "https://saadariano.github.io/linkery.ai/WebMark.apk",
   "releasedAt": "2026-12-21",
-  "notes": "Save note as menu is now light white (PDF, Word, PowerPoint, Image, Text) and bookmark sync is fixed for large collections: reads in small pages with progress, loop protection, and no restart from zero.",
-  "sha256": "382271ca098a87f96ccccee8b00853aa089b92f478f208ce9d21ebb6180cbd42"
+  "notes": "Section features inside Notes/Bookmarks/Passwords, 2FA website logo, Export/Import JSON, voice note. Bookmark sync fix included.",
+  "sha256": "983f5e1730db27d0fa8fbb20b93acb2a717adfad4f44327a316ce1fd8478014b"
 }
