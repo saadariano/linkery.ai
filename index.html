@@ -13047,5 +13047,505 @@ dialog[data-workspace-theme="dark"] .wm-note-reminder-badge{color:#ffc180}
 })();
 </script>
 
+
+<script>
+/* WebMark Save note as (1.30.11) - same module as APK note-save-as.js, inlined for GitHub Pages */
+/* WebMark "Save note as" export menu.
+   Formats: PDF, Microsoft Word (.docx), Microsoft PowerPoint (.pptx),
+   Image (.png), Text (.txt).
+   Saving reuses wmDownload(), which android.js intercepts in the APK and
+   routes to the native ACTION_CREATE_DOCUMENT save picker. */
+(function () {
+'use strict';
+var FORMATS = [
+  {id:'pdf',  label:'PDF file',                 ext:'pdf',  mime:'application/pdf'},
+  {id:'docx', label:'Microsoft Word file',      ext:'docx', mime:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'},
+  {id:'pptx', label:'Microsoft PowerPoint file',ext:'pptx', mime:'application/vnd.openxmlformats-officedocument.presentationml.presentation'},
+  {id:'png',  label:'Image file',               ext:'png',  mime:'image/png'},
+  {id:'txt',  label:'Text file',                ext:'txt',  mime:'text/plain;charset=utf-8'}
+];
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c];});}
+function safeName(title){
+  var n=String(title||'WebMark Note').replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').replace(/\s+/g,' ').trim().slice(0,60).replace(/[. ]+$/,'');
+  return n||'WebMark Note';
+}
+/* ---------- note -> blocks ---------- */
+function blocksFromRich(html){
+  var blocks=[];
+  if(typeof DOMParser==='undefined'||!html) return blocks;
+  var doc=new DOMParser().parseFromString('<body>'+html+'</body>','text/html');
+  function runs(node,style,out){
+    node.childNodes.forEach(function(child){
+      if(child.nodeType===3){ if(child.textContent) out.push({text:child.textContent,b:!!style.b,i:!!style.i,u:!!style.u}); return; }
+      if(child.nodeType!==1) return;
+      var tag=child.tagName.toLowerCase();
+      if(tag==='br'){ out.push({text:'\n',b:false,i:false,u:false}); return; }
+      var next={b:style.b||tag==='b'||tag==='strong',i:style.i||tag==='i'||tag==='em',u:style.u||tag==='u'};
+      runs(child,next,out);
+    });
+    return out;
+  }
+  function walk(node){
+    node.childNodes.forEach(function(child){
+      if(child.nodeType===3){
+        if(child.textContent.trim()) blocks.push({type:'p',runs:[{text:child.textContent}]});
+        return;
+      }
+      if(child.nodeType!==1) return;
+      var tag=child.tagName.toLowerCase();
+      if(tag==='ul'||tag==='ol'){
+        var n=0;
+        child.querySelectorAll(':scope > li').forEach(function(li){
+          n++;
+          blocks.push({type:'li',marker:tag==='ol'?n+'. ':'• ',runs:runs(li,{b:false,i:false,u:false},[])});
+        });
+      }else if(/^(p|div|h[1-6]|blockquote|pre|li)$/.test(tag)){
+        var r=runs(child,{b:false,i:false,u:false},[]);
+        if(r.some(function(x){return x.text.trim();}))
+          blocks.push({type:/^h[1-6]$/.test(tag)?'h':'p',runs:r});
+        else if(tag==='p'||tag==='div') blocks.push({type:'p',runs:[]});
+      }else walk(child);
+    });
+  }
+  walk(doc.body);
+  return blocks;
+}
+function noteBlocks(note){
+  var blocks=blocksFromRich(note.rich);
+  if(!blocks.length){
+    blocks=String(note.body||'').split(/\r?\n/).map(function(line){
+      var m=line.match(/^\s*([•\-*]|\d+[.)])\s+(.*)$/);
+      if(m) return {type:'li',marker:/^\d/.test(m[1])?m[1].replace(/[)]/,'.')+' ':'• ',runs:[{text:m[2]}]};
+      return {type:'p',runs:line?[{text:line}]:[]};
+    });
+  }
+  while(blocks.length&&!blocks[blocks.length-1].runs.some(function(r){return r.text.trim();})) blocks.pop();
+  return blocks;
+}
+function blockText(b){return (b.marker||'')+b.runs.map(function(r){return r.text;}).join('');}
+function plainText(note){
+  var lines=[note.title||'WebMark Note'];
+  if(note.date) lines.push(note.date);
+  lines.push('');
+  noteBlocks(note).forEach(function(b){lines.push(blockText(b));});
+  return lines.join('\n')+'\n';
+}
+/* ---------- ZIP (store) writer for OOXML ---------- */
+var CRC_TABLE=null;
+function crc32(bytes){
+  if(!CRC_TABLE){CRC_TABLE=[];for(var n=0;n<256;n++){var c=n;for(var k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;CRC_TABLE[n]=c>>>0;}}
+  var crc=0xFFFFFFFF;
+  for(var i=0;i<bytes.length;i++) crc=CRC_TABLE[(crc^bytes[i])&0xFF]^(crc>>>8);
+  return (crc^0xFFFFFFFF)>>>0;
+}
+function zipStore(files){
+  var enc=new TextEncoder(),chunks=[],central=[],offset=0;
+  files.forEach(function(f){
+    var name=enc.encode(f.name),data=typeof f.data==='string'?enc.encode(f.data):f.data,crc=crc32(data);
+    var head=new DataView(new ArrayBuffer(30));
+    head.setUint32(0,0x04034b50,true);head.setUint16(4,20,true);head.setUint16(6,0x0800,true);
+    head.setUint16(8,0,true);head.setUint32(14,crc,true);
+    head.setUint32(18,data.length,true);head.setUint32(22,data.length,true);head.setUint16(26,name.length,true);
+    chunks.push(new Uint8Array(head.buffer),name,data);
+    var cen=new DataView(new ArrayBuffer(46));
+    cen.setUint32(0,0x02014b50,true);cen.setUint16(4,20,true);cen.setUint16(6,20,true);cen.setUint16(8,0x0800,true);
+    cen.setUint32(16,crc,true);cen.setUint32(20,data.length,true);cen.setUint32(24,data.length,true);
+    cen.setUint16(28,name.length,true);cen.setUint32(42,offset,true);
+    central.push(new Uint8Array(cen.buffer),name);
+    offset+=30+name.length+data.length;
+  });
+  var centralSize=central.reduce(function(s,c){return s+c.length;},0);
+  var end=new DataView(new ArrayBuffer(22));
+  end.setUint32(0,0x06054b50,true);end.setUint16(8,files.length,true);end.setUint16(10,files.length,true);
+  end.setUint32(12,centralSize,true);end.setUint32(16,offset,true);
+  var all=chunks.concat(central,[new Uint8Array(end.buffer)]);
+  var total=all.reduce(function(s,c){return s+c.length;},0),out=new Uint8Array(total),pos=0;
+  all.forEach(function(c){out.set(c,pos);pos+=c.length;});
+  return out;
+}
+/* ---------- DOCX ---------- */
+function docxBytes(note){
+  function runXml(r){
+    var props=(r.b?'<w:b/>':'')+(r.i?'<w:i/>':'')+(r.u?'<w:u w:val="single"/>':'');
+    return r.text.split('\n').map(function(part,i){
+      return '<w:r>'+(props?'<w:rPr>'+props+'</w:rPr>':'')+(i?'<w:br/>':'')+
+        (part?'<w:t xml:space="preserve">'+esc(part)+'</w:t>':'')+'</w:r>';
+    }).join('');
+  }
+  function para(b,style){
+    var pPr=(style?'<w:pStyle w:val="'+style+'"/>':'')+
+      (b&&b.type==='li'?'<w:ind w:left="420" w:hanging="220"/>':'')+
+      '<w:spacing w:after="120"/>';
+    var runs=b?(b.marker?runXml({text:b.marker}):'')+b.runs.map(runXml).join(''):'';
+    return '<w:p><w:pPr>'+pPr+'</w:pPr>'+runs+'</w:p>';
+  }
+  var body=para({type:'h',runs:[{text:note.title||'WebMark Note',b:true}]},'Title');
+  if(note.date) body+=para({type:'p',runs:[{text:note.date,i:true}]});
+  noteBlocks(note).forEach(function(b){body+=para(b,b.type==='h'?'Heading2':null);});
+  var documentXml='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'+
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'+body+
+    '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr></w:body></w:document>';
+  var styles='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'+
+    '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'+
+    '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:style>'+
+    '<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="240"/></w:pPr><w:rPr><w:b/><w:sz w:val="44"/><w:szCs w:val="44"/><w:color w:val="5B35AB"/></w:rPr></w:style>'+
+    '<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="30"/><w:szCs w:val="30"/></w:rPr></w:style></w:styles>';
+  return zipStore([
+    {name:'[Content_Types].xml',data:'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>'},
+    {name:'_rels/.rels',data:'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>'},
+    {name:'word/_rels/document.xml.rels',data:'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'},
+    {name:'word/document.xml',data:documentXml},
+    {name:'word/styles.xml',data:styles},
+    {name:'docProps/core.xml',data:'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>'+esc(note.title||'WebMark Note')+'</dc:title><dc:creator>WebMark</dc:creator></cp:coreProperties>'}
+  ]);
+}
+/* ---------- PPTX ---------- */
+function pptxBytes(note){
+  var blocks=noteBlocks(note),groups=[],current=[];
+  blocks.forEach(function(b){
+    var len=blockText(b).length;
+    if(current.length&&(current.length>=7||current.reduce(function(s,x){return s+blockText(x).length;},0)+len>900)){
+      groups.push(current);current=[];
+    }
+    current.push(b);
+  });
+  if(current.length||!groups.length) groups.push(current);
+  function shape(id,name,x,y,cx,cy,paras){
+    return '<p:sp><p:nvSpPr><p:cNvPr id="'+id+'" name="'+name+'"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'+
+      '<p:spPr><a:xfrm><a:off x="'+x+'" y="'+y+'"/><a:ext cx="'+cx+'" cy="'+cy+'"/></a:xfrm>'+
+      '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'+
+      '<p:txBody><a:bodyPr wrap="square"><a:normAutofit/></a:bodyPr><a:lstStyle/>'+paras+'</p:txBody></p:sp>';
+  }
+  function para(runs,size,bold,color,spaceAfter){
+    var r=runs.map(function(run){
+      return run.text.split('\n').map(function(part,i){
+        return (i?'<a:br/>':'')+(part?'<a:r><a:rPr lang="en-US" sz="'+size+'"'+((bold||run.b)?' b="1"':'')+(run.i?' i="1"':'')+
+          (run.u?' u="sng"':'')+'><a:solidFill><a:srgbClr val="'+color+'"/></a:solidFill>'+
+          '<a:latin typeface="Calibri"/></a:rPr><a:t>'+esc(part)+'</a:t></a:r>':'');
+      }).join('');
+    }).join('');
+    return '<a:p><a:pPr spcAft="'+(spaceAfter||600)+'"/>'+(r||'<a:endParaRPr lang="en-US" sz="'+size+'"/>')+'</a:p>';
+  }
+  function slideXml(title,paras,titleSize){
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'+
+    '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'+
+    '<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>'+
+    '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'+
+    shape(2,'Title',685800,457200,10820400,1371600,para([{text:title}],titleSize,true,'5B35AB',0))+
+    shape(3,'Body',685800,1828800,10820400,4572000,paras)+
+    '</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>';
+  }
+  var slides=[];
+  slides.push(slideXml(note.title||'WebMark Note',
+    para([{text:note.date||'WebMark note'}],2000,false,'666666',0),4400));
+  groups.forEach(function(group,gi){
+    var paras=group.map(function(b){
+      var runs=(b.marker?[{text:b.marker}]:[]).concat(b.runs);
+      return para(runs.length?runs:[{text:''}],b.type==='h'?2800:2200,b.type==='h','18181B',700);
+    }).join('')||para([{text:''}],2200,false,'18181B',0);
+    slides.push(slideXml((note.title||'WebMark Note')+(groups.length>1?' ('+(gi+1)+'/'+groups.length+')':''),paras,3200));
+  });
+  var theme='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'+
+    '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="WebMark"><a:themeElements>'+
+    '<a:clrScheme name="WebMark"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="5B35AB"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2><a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme>'+
+    '<a:fontScheme name="WebMark"><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme>'+
+    '<a:fmtScheme name="WebMark"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'+
+    '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'+
+    '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'+
+    '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>'+
+    '</a:themeElements></a:theme>';
+  var master='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'+
+    '<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'+
+    '<p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld>'+
+    '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'+
+    '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>'+
+    '<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400" b="1"><a:latin typeface="Calibri Light"/></a:defRPr></a:lvl1pPr></p:titleStyle>'+
+    '<p:bodyStyle><a:lvl1pPr><a:defRPr sz="2200"><a:latin typeface="Calibri"/></a:defRPr></a:lvl1pPr></p:bodyStyle>'+
+    '<p:otherStyle><a:lvl1pPr><a:defRPr sz="1800"><a:latin typeface="Calibri"/></a:defRPr></a:lvl1pPr></p:otherStyle></p:txStyles></p:sldMaster>';
+  var layout='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'+
+    '<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank" preserve="1">'+
+    '<p:cSld name="Blank"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld>'+
+    '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>';
+  var presRels='<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>';
+  var sldIds='';
+  slides.forEach(function(_,i){
+    presRels+='<Relationship Id="rId'+(i+2)+'" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide'+(i+1)+'.xml"/>';
+    sldIds+='<p:sldId id="'+(256+i)+'" r:id="rId'+(i+2)+'"/>';
+  });
+  presRels+='<Relationship Id="rId'+(slides.length+2)+'" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>';
+  var presentation='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'+
+    '<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'+
+    '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>'+sldIds+'</p:sldIdLst>'+
+    '<p:sldSz cx="12192000" cy="6858000"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>';
+  var types='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'+
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'+
+    '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>';
+  slides.forEach(function(_,i){types+='<Override PartName="/ppt/slides/slide'+(i+1)+'.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>';});
+  types+='<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'+
+    '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'+
+    '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'+
+    '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>';
+  var files=[
+    {name:'[Content_Types].xml',data:types},
+    {name:'_rels/.rels',data:'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>'},
+    {name:'ppt/presentation.xml',data:presentation},
+    {name:'ppt/_rels/presentation.xml.rels',data:'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'+presRels+'</Relationships>'},
+    {name:'ppt/slideMasters/slideMaster1.xml',data:master},
+    {name:'ppt/slideMasters/_rels/slideMaster1.xml.rels',data:'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>'},
+    {name:'ppt/slideLayouts/slideLayout1.xml',data:layout},
+    {name:'ppt/slideLayouts/_rels/slideLayout1.xml.rels',data:'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>'},
+    {name:'ppt/theme/theme1.xml',data:theme},
+    {name:'docProps/core.xml',data:'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>'+esc(note.title||'WebMark Note')+'</dc:title><dc:creator>WebMark</dc:creator></cp:coreProperties>'}
+  ];
+  slides.forEach(function(xml,i){
+    files.push({name:'ppt/slides/slide'+(i+1)+'.xml',data:xml});
+    files.push({name:'ppt/slides/_rels/slide'+(i+1)+'.xml.rels',data:'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>'});
+  });
+  return zipStore(files);
+}
+/* ---------- PDF ---------- */
+function minimalPdf(note){
+  var lines=[];
+  plainText(note).split('\n').forEach(function(line){
+    while(line.length>95){lines.push(line.slice(0,95));line=line.slice(95);}
+    lines.push(line);
+  });
+  var pages=[];
+  for(var i=0;i<lines.length;i+=46) pages.push(lines.slice(i,i+46));
+  if(!pages.length) pages=[[]];
+  var objects=['<< /Type /Catalog /Pages 2 0 R >>',''];
+  var kids=[];
+  pages.forEach(function(pageLines,pi){
+    var content='BT /F1 13 Tf 56 786 Td 17 TL ';
+    pageLines.forEach(function(line,li){
+      var safe=line.replace(/[^\x20-\x7E]/g,'?').replace(/\\/g,'\\\\').replace(/\(/g,'\\(').replace(/\)/g,'\\)');
+      content+=(li?'T* ':'')+'('+safe+') Tj ';
+    });
+    content+='ET';
+    var pageObj=3+pi*2,contentObj=pageObj+1;
+    kids.push(pageObj+' 0 R');
+    objects[pageObj-1]='<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents '+contentObj+' 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>';
+    objects[contentObj-1]='<< /Length '+content.length+' >>\nstream\n'+content+'\nendstream';
+  });
+  objects[1]='<< /Type /Pages /Kids ['+kids.join(' ')+'] /Count '+pages.length+' >>';
+  var out='%PDF-1.4\n',offsets=[];
+  objects.forEach(function(obj,i){offsets[i]=out.length;out+=(i+1)+' 0 obj\n'+obj+'\nendobj\n';});
+  var xref=out.length;
+  out+='xref\n0 '+(objects.length+1)+'\n0000000000 65535 f \n';
+  offsets.forEach(function(o){out+=String(o).padStart(10,'0')+' 00000 n \n';});
+  out+='trailer\n<< /Size '+(objects.length+1)+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF';
+  return new TextEncoder().encode(out);
+}
+function canvasPdf(note){
+  if(!(typeof jspdf!=='undefined'&&jspdf.jsPDF)||typeof document==='undefined') return minimalPdf(note);
+  var file=new jspdf.jsPDF({unit:'mm',format:'a4',compress:true});
+  var page=document.createElement('canvas');page.width=1190;page.height=1684;
+  var ctx=page.getContext('2d'),padding=82,width=page.width-2*padding,y;
+  function clear(){ctx.fillStyle='#fff';ctx.fillRect(0,0,page.width,page.height);ctx.textBaseline='top';y=padding;}
+  function flush(){file.addImage(page.toDataURL('image/jpeg',0.96),'JPEG',0,0,210,297);}
+  function text(value,size,bold,color){
+    var font=(bold?'bold ':'')+size+'px Arial, sans-serif',lineHeight=Math.ceil(size*1.45);
+    String(value).split(/\r?\n/).forEach(function(paragraph){
+      var rtl=/^[^\p{L}]*[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(paragraph);
+      function line(word){
+        if(y+lineHeight>page.height-padding){flush();file.addPage();clear();}
+        ctx.font=font;ctx.fillStyle=color||'#18181b';ctx.direction=rtl?'rtl':'ltr';
+        ctx.textAlign=rtl?'right':'left';ctx.fillText(word,rtl?page.width-padding:padding,y);y+=lineHeight;
+      }
+      ctx.font=font;
+      var held='';
+      paragraph.split(/(\s+)/).forEach(function(word){
+        if(ctx.measureText(held+word).width<=width){held+=word;return;}
+        if(held.trim()) line(held.trimEnd());
+        held='';
+        if(!word.trim()) return;
+        if(ctx.measureText(word).width<=width){held=word;return;}
+        for(var i=0;i<word.length;i++){
+          if(held&&ctx.measureText(held+word[i]).width>width){line(held);held='';}
+          held+=word[i];
+        }
+      });
+      line(held.trimEnd());
+    });
+  }
+  clear();
+  text(note.title||'WebMark Note',42,true,'#5b35ab');
+  if(note.date) text(note.date,24,false,'#555');
+  y+=16;
+  noteBlocks(note).forEach(function(b){text(blockText(b),30,b.type==='h');if(b.type==='h')y+=6;});
+  if(note.drawing){
+    var h=width*note.drawing.height/note.drawing.width;
+    if(y+h>page.height-padding){flush();file.addPage();clear();}
+    ctx.drawImage(note.drawing,padding,y,width,h);y+=h;
+  }
+  flush();
+  return new Uint8Array(file.output('arraybuffer'));
+}
+/* ---------- PNG ---------- */
+function pngBlob(note){
+  return new Promise(function(resolve,reject){
+    if(typeof document==='undefined'){reject(Error('Image export needs a browser canvas.'));return;}
+    var W=1080,padding=72,width=W-2*padding;
+    var measure=document.createElement('canvas').getContext('2d');
+    function wrap(value,size,bold){
+      var font=(bold?'bold ':'')+size+'px Arial, sans-serif';measure.font=font;
+      var lines=[];
+      String(value).split(/\r?\n/).forEach(function(paragraph){
+        var held='';
+        paragraph.split(/(\s+)/).forEach(function(word){
+          if(measure.measureText(held+word).width<=width){held+=word;return;}
+          if(held.trim()) lines.push(held.trimEnd());
+          held=word.trim()?word:'';
+          while(measure.measureText(held).width>width&&held.length>1){
+            var cut=held.length-1;
+            while(cut>1&&measure.measureText(held.slice(0,cut)).width>width) cut--;
+            lines.push(held.slice(0,cut));held=held.slice(cut);
+          }
+        });
+        lines.push(held.trimEnd());
+      });
+      return lines;
+    }
+    var titleLines=wrap(note.title||'WebMark Note',52,true);
+    var bodyLines=[];
+    noteBlocks(note).forEach(function(b){
+      wrap(blockText(b),34,b.type==='h').forEach(function(l){bodyLines.push({text:l,bold:b.type==='h'});});
+    });
+    var drawingH=note.drawing?Math.round(width*note.drawing.height/note.drawing.width):0;
+    var H=Math.min(12000,padding*2+titleLines.length*72+(note.date?44:0)+24+bodyLines.length*50+drawingH+24);
+    var canvas=document.createElement('canvas');canvas.width=W;canvas.height=H;
+    var ctx=canvas.getContext('2d');
+    ctx.fillStyle='#ffffff';ctx.fillRect(0,0,W,H);ctx.textBaseline='top';
+    var y=padding;
+    function draw(lines,size,bold,color,lineHeight){
+      ctx.font=(bold?'bold ':'')+size+'px Arial, sans-serif';ctx.fillStyle=color;
+      lines.forEach(function(line){
+        var rtl=/^[^\p{L}]*[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(line);
+        ctx.direction=rtl?'rtl':'ltr';ctx.textAlign=rtl?'right':'left';
+        ctx.fillText(line,rtl?W-padding:padding,y);y+=lineHeight;
+      });
+    }
+    draw(titleLines,52,true,'#5b35ab',72);
+    if(note.date) draw([note.date],28,false,'#666666',44);
+    y+=24;
+    bodyLines.forEach(function(l){draw([l.text],34,l.bold,'#18181b',50);});
+    if(note.drawing&&y+drawingH<=H){ctx.drawImage(note.drawing,padding,y,width,drawingH);y+=drawingH;}
+    if(canvas.toBlob) canvas.toBlob(function(b){b?resolve(b):reject(Error('Could not create the image.'));},'image/png');
+    else{
+      var data=canvas.toDataURL('image/png').split(',')[1],bin=atob(data),bytes=new Uint8Array(bin.length);
+      for(var i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+      resolve(new Blob([bytes],{type:'image/png'}));
+    }
+  });
+}
+/* ---------- save ---------- */
+function toast(message){
+  if(typeof document==='undefined') return;
+  var el=document.createElement('div');
+  el.textContent=message;
+  el.style.cssText='position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:99999;background:#18181b;color:#fff;padding:12px 18px;border-radius:12px;font:14px system-ui,sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.35);max-width:90vw;text-align:center';
+  document.body.append(el);
+  setTimeout(function(){el.remove();},3500);
+}
+async function save(note,formatId){
+  var format=FORMATS.find(function(f){return f.id===formatId;});
+  if(!format) throw Error('Unknown format.');
+  var name=safeName(note.title)+'.'+format.ext,data;
+  if(formatId==='txt') data=new TextEncoder().encode(plainText(note));
+  else if(formatId==='docx') data=docxBytes(note);
+  else if(formatId==='pptx') data=pptxBytes(note);
+  else if(formatId==='pdf') data=canvasPdf(note);
+  else if(formatId==='png') data=await pngBlob(note);
+  if(typeof wmDownload==='function') wmDownload(name,data,format.mime);
+  else{
+    var url=URL.createObjectURL(new Blob([data],{type:format.mime}));
+    var a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();
+    setTimeout(function(){a.remove();URL.revokeObjectURL(url);},10000);
+  }
+  toast('Save note as: choose where to save '+name);
+  return name;
+}
+/* ---------- UI ---------- */
+function currentEditorNote(){
+  var title=document.getElementById('wm-note-title');
+  var body=document.getElementById('wm-note-body');
+  var rich=document.getElementById('wm-studio-rich');
+  var ink=document.getElementById('wm-studio-ink');
+  var drawing=null;
+  if(ink&&ink.width){
+    try{
+      var px=ink.getContext('2d').getImageData(0,0,ink.width,ink.height).data,drawn=false;
+      for(var i=3;i<px.length;i+=16){if(px[i]){drawn=true;break;}}
+      if(drawn) drawing=ink;
+    }catch(e){}
+  }
+  return {title:(title&&title.value)||'WebMark Note',body:(body&&body.value)||'',
+    rich:rich?rich.innerHTML:'',drawing:drawing,date:new Date().toLocaleString()};
+}
+function currentReaderNote(){
+  var title=document.getElementById('wm-note-reader-title');
+  var text=document.getElementById('wm-note-reader-text');
+  var meta=document.getElementById('wm-note-reader-meta');
+  var canvas=text?text.querySelector('canvas'):null;
+  return {title:(title&&title.textContent)||'WebMark Note',body:text?text.textContent:'',
+    rich:text?text.innerHTML:'',drawing:canvas,date:meta?meta.textContent:''};
+}
+function openMenu(getNote){
+  var old=document.getElementById('wm-save-note-as');
+  if(old) old.remove();
+  var dialog=document.createElement('dialog');
+  dialog.id='wm-save-note-as';
+  dialog.setAttribute('aria-label','Save note as');
+  dialog.style.cssText='border:1px solid #e3e6e8;border-radius:18px;padding:10px;min-width:min(340px,92vw);background:#fff;color:#17202a;box-shadow:0 18px 60px rgba(0,0,0,.18)';
+  var html='<style>#wm-save-note-as button[data-save-format]:hover,#wm-save-note-as button[data-save-format]:active,#wm-save-note-as button[data-save-close]:hover,#wm-save-note-as button[data-save-close]:active{background:#f1f3f4}</style>'+
+    '<div style="font:700 17px system-ui,sans-serif;padding:12px 14px 8px;color:#17202a">Save note as</div>';
+  FORMATS.forEach(function(f){
+    html+='<button type="button" data-save-format="'+f.id+'" style="display:block;width:100%;text-align:left;background:none;border:0;color:#17202a;font:16px system-ui,sans-serif;padding:14px;cursor:pointer;border-radius:10px">'+f.label+'</button>';
+  });
+  html+='<button type="button" data-save-close style="display:block;width:100%;text-align:center;background:none;border:0;color:#5f6b76;font:15px system-ui,sans-serif;padding:12px;cursor:pointer;border-radius:10px">Cancel</button>';
+  dialog.innerHTML=html;
+  document.body.append(dialog);
+  dialog.addEventListener('click',async function(event){
+    var format=event.target.closest('[data-save-format]')?.dataset.saveFormat;
+    if(event.target.closest('[data-save-close]')||event.target===dialog){dialog.close();dialog.remove();return;}
+    if(!format) return;
+    dialog.close();dialog.remove();
+    try{await save(getNote(),format);}
+    catch(error){alert(error.message||'Could not save this note.');}
+  });
+  if(dialog.showModal) dialog.showModal(); else dialog.setAttribute('open','');
+}
+function install(){
+  var share=document.getElementById('wm-studio-share');
+  if(share&&!document.getElementById('wm-studio-save-as')){
+    var button=document.createElement('button');
+    button.type='button';button.className='wm-notes-button';button.id='wm-studio-save-as';
+    button.textContent='Save note as';
+    share.parentElement.insertBefore(button,share);
+    button.onclick=function(){openMenu(currentEditorNote);};
+  }
+  var readerShare=document.querySelector('[data-note-action="reader-share"]');
+  if(readerShare&&!document.getElementById('wm-reader-save-as')){
+    var rButton=document.createElement('button');
+    rButton.type='button';rButton.className='wm-notes-button';rButton.id='wm-reader-save-as';
+    rButton.textContent='Save note as';
+    readerShare.parentElement.insertBefore(rButton,readerShare);
+    rButton.onclick=function(){openMenu(currentReaderNote);};
+  }
+}
+var api={FORMATS:FORMATS,safeName:safeName,noteBlocks:noteBlocks,plainText:plainText,
+  docxBytes:docxBytes,pptxBytes:pptxBytes,pdfBytes:canvasPdf,minimalPdf:minimalPdf,
+  pngBlob:pngBlob,save:save,openMenu:openMenu,zipStore:zipStore,crc32:crc32};
+if(typeof window!=='undefined'){
+  window.WebMarkNoteSaveAs=api;
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',install);
+  else install();
+  /* Note studio buttons are injected after setup; watch briefly for them. */
+  var tries=0,timer=setInterval(function(){install();if(++tries>40||document.getElementById('wm-studio-save-as'))clearInterval(timer);},500);
+}
+if(typeof module!=='undefined'&&module.exports) module.exports=api;
+})();
+
+</script>
 </body>
 </html>
