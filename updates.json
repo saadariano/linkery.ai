@@ -1,8 +1,8 @@
 {
-  "versionCode": 55,
-  "versionName": "1.31.0",
+  "versionCode": 57,
+  "versionName": "1.31.2",
   "apkUrl": "https://saadariano.github.io/linkery.ai/WebMark.apk",
   "releasedAt": "2026-12-21",
-  "notes": "Section features inside Notes/Bookmarks/Passwords, 2FA website logo, Export/Import JSON, voice note. Bookmark sync fix included.",
-  "sha256": "983f5e1730db27d0fa8fbb20b93acb2a717adfad4f44327a316ce1fd8478014b"
+  "notes": "Fixes Export WITH passwords falsely saying no vault, duplicates now keep the oldest copy, and hides Settings/lock icons on the locked Passwords page. Bookmark sync fix included.",
+  "sha256": "d7e4db929f44c405c1f997a70b52f616888859060ecb48610f4be4e3328a9982"
 }
